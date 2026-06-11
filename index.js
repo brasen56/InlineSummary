@@ -4,7 +4,6 @@
 // Constants
 // =========================
 const kExtraDataKey = "ILS_Data";
-const kOriginalMessagesKey = "OriginalMessages";
 const kMessageEstimatedTokenCountKey = "EstimatedTokens";
 
 const kMsgBtnColours = {
@@ -62,6 +61,16 @@ import
 	StartGenerate,
 	FinishGenerate,
 } from './generate.js'
+
+import
+{
+	kRefKey,
+	IsSummaryMessage,
+	ResolveOriginals,
+	StoreOriginals,
+	ReleaseOriginals,
+	MigrateChat,
+} from './originals-store.js'
 
 // =========================
 // Helpers
@@ -122,7 +131,28 @@ function IsValidRangeSelection(selection)
 // =========================
 function HasOriginalMessages(msgObject)
 {
-	return msgObject && msgObject.extra && msgObject.extra[kExtraDataKey] && Array.isArray(msgObject.extra[kExtraDataKey][kOriginalMessagesKey]);
+	return IsSummaryMessage(msgObject);
+}
+
+// Save + reload guard. On very large chats reloadCurrentChat() can come back
+// with an empty chat array; any saveChat() after that point would overwrite
+// the chat file with the empty chat and destroy it. Returns false (and shows
+// an error) when that happens — callers must abort and NOT save again.
+async function SaveAndReloadChat(stContext, opName)
+{
+	const expectedLength = stContext.chat.length;
+	await stContext.saveChat();
+	await stContext.reloadCurrentChat();
+
+	const freshContext = SillyTavern.getContext();
+	if (expectedLength > 0 && freshContext.chat.length === 0)
+	{
+		ShowError("[ILS] Chat came back EMPTY after reloading during " + opName + ".\n"
+			+ "The chat was saved correctly before the reload, but to avoid overwriting it "
+			+ "the operation has been aborted. Refresh the page (F5) to reload the chat.");
+		return false;
+	}
+	return true;
 }
 
 async function CreateEmptySummaryMessage(originalMessages, stContext)
@@ -149,9 +179,11 @@ async function CreateEmptySummaryMessage(originalMessages, stContext)
 			break;
 	}
 
-	// Store original messages
+	// Store original messages in chat metadata; the message only carries a ref.
+	// Embedding them in extra made SillyTavern's swipe sync structuredClone the
+	// whole payload into swipe_info, ballooning the chat file.
 	summary.extra[kExtraDataKey] = {};
-	summary.extra[kExtraDataKey][kOriginalMessagesKey] = originalMessages;
+	summary.extra[kExtraDataKey][kRefKey] = StoreOriginals(stContext, originalMessages);
 	summary.extra[kExtraDataKey][kMessageEstimatedTokenCountKey] = await Promise.all(originalMessages.map(item => stContext.getTokenCountAsync(item.mes)));
 
 	return summary;
@@ -300,14 +332,32 @@ async function GenerateSummaryAI()
 	// Insert summary message into chat and save/reload
 	stContext.chat.splice(selection.start, 0, newSummaryMsg);
 
-	await stContext.saveChat();
-	await stContext.reloadCurrentChat();
+	const summaryRefId = newSummaryMsg.extra[kExtraDataKey][kRefKey];
 
-	await BringIntoView(selection.start);
+	if (!await SaveAndReloadChat(stContext, "summarisation"))
+	{
+		// Still settle the in-flight generation (restores token limits etc.),
+		// but do NOT touch or save the chat again.
+		await FinishGenerate(stContext, genStart);
+		await SwapBackFromSummaryProfile(stContext, useDifferentProfile, prevProfile, useDifferentApiPreset, prevPreset);
+		stContext.activateSendButtons();
+		ilsInstance.operationLock = false;
+		return false;
+	}
+
+	// The reload rebuilt the chat from disk — re-acquire the context and find
+	// our summary message by ref. Indexes can shift while the LLM generates
+	// (this used to write the summary over the wrong message).
+	stContext = SillyTavern.getContext();
+	const FindSummaryIndex = () => stContext.chat.findIndex(m => m?.extra?.[kExtraDataKey]?.[kRefKey] === summaryRefId);
+
+	let summaryIndex = FindSummaryIndex();
+	await BringIntoView(summaryIndex);
 
 	// Find and update the HTML element for the summary message with a loading spinner
+	if (summaryIndex > -1)
 	{
-		const summaryMsgElement = document.querySelector(`.mes[mesid="${selection.start}"]`);
+		const summaryMsgElement = document.querySelector(`.mes[mesid="${summaryIndex}"]`);
 		if (summaryMsgElement)
 		{
 			const mesTextElement = summaryMsgElement.querySelector(".mes_text");
@@ -325,22 +375,35 @@ async function GenerateSummaryAI()
 	// Now await for the LLM response to complete
 	let genResponse = await FinishGenerate(stContext, genStart);
 
-	await PopulateSummaryMessage(stContext, stContext.chat[selection.start], genResponse.mainMsg, genResponse.reasoning);
+	// Re-locate the summary in case the chat shifted during generation
+	stContext = SillyTavern.getContext();
+	summaryIndex = FindSummaryIndex();
+	if (summaryIndex === -1)
+	{
+		ShowError("[ILS] Could not find the summary message after generation (was it deleted?).\nThe summary text was not applied.");
+		await SwapBackFromSummaryProfile(stContext, useDifferentProfile, prevProfile, useDifferentApiPreset, prevPreset);
+		stContext.activateSendButtons();
+		ilsInstance.operationLock = false;
+		return false;
+	}
+
+	await PopulateSummaryMessage(stContext, stContext.chat[summaryIndex], genResponse.mainMsg, genResponse.reasoning);
 
 	// Save and reload to reflect the final response in the UI
-	await stContext.saveChat();
-	await stContext.reloadCurrentChat();
+	const finalReloadOk = await SaveAndReloadChat(stContext, "summarisation");
 
 	await SwapBackFromSummaryProfile(stContext, useDifferentProfile, prevProfile, useDifferentApiPreset, prevPreset);
 
 	stContext.activateSendButtons();
 	ilsInstance.operationLock = false;
 
-	BringIntoView(selection.start);
+	if (finalReloadOk)
+	{
+		BringIntoView(summaryIndex);
+		ClearSelection(SillyTavern.getContext());
+	}
 
-	ClearSelection(stContext);
-
-	return genResponse.isOk;
+	return genResponse.isOk && finalReloadOk;
 }
 
 async function GenerateSummaryManual()
@@ -371,15 +434,16 @@ async function GenerateSummaryManual()
 	// Add Summary
 	stContext.chat.splice(selection.start, 0, newSummaryMsg);
 
-	await stContext.saveChat();
-	await stContext.reloadCurrentChat();
+	const reloadOk = await SaveAndReloadChat(stContext, "manual summarisation");
 
-	BringIntoView(selection.start);
+	if (reloadOk)
+	{
+		BringIntoView(selection.start);
+		ClearSelection(SillyTavern.getContext());
+	}
 	ilsInstance.operationLock = false;
 
-	ClearSelection(stContext);
-
-	return true;
+	return reloadOk;
 }
 
 // =========================
@@ -555,23 +619,24 @@ const kHeaderButtons = [
 
 			// Technically this being false should be an error, since we shouldn't be able to click restore
 			// on a message that doesn't have Original Messages.
-			if (HasOriginalMessages(summaryMsg))
+			const originals = ResolveOriginals(summaryMsg, stContext);
+			if (originals)
 			{
-				// TODO: move this into a separate function
-				let originals = summaryMsg.extra[kExtraDataKey][kOriginalMessagesKey];
-
 				stContext.chat.splice(msgIndex + 1, 0, ...originals);
 				stContext.chat.splice(msgIndex, 1);
+				ReleaseOriginals(summaryMsg, stContext);
 			}
 
-			await stContext.saveChat();
-			await stContext.reloadCurrentChat();
+			const reloadOk = await SaveAndReloadChat(stContext, "restore");
 
 			stContext.activateSendButtons();
 			ilsInstance.operationLock = false;
-			ClearSelection(stContext);
 
-			BringIntoView(msgIndex);
+			if (reloadOk)
+			{
+				ClearSelection(SillyTavern.getContext());
+				BringIntoView(msgIndex);
+			}
 		}
 	},
 	// Regenerate
@@ -605,7 +670,15 @@ const kHeaderButtons = [
 				return;
 			}
 
-			const originalMessages = summaryMsg.extra[kExtraDataKey][kOriginalMessagesKey];
+			const originalMessages = ResolveOriginals(summaryMsg, stContext);
+			if (!originalMessages)
+			{
+				ShowError("[ILS] Could not resolve the original messages for this summary.");
+				await SwapBackFromSummaryProfile(stContext, useDifferentProfile, prevProfile, useDifferentApiPreset, prevPreset);
+				stContext.activateSendButtons();
+				ilsInstance.operationLock = false;
+				return;
+			}
 			const { promptOk, promptText, promptError } = await MakeSummaryPrompt(msgIndex, stContext.chat.length - (msgIndex + 1), originalMessages, stContext, gSettings);
 
 			if (!promptOk)
@@ -646,15 +719,15 @@ const kHeaderButtons = [
 			await PopulateSummaryMessage(stContext, summaryMsg, genResponse.mainMsg, genResponse.reasoning);
 
 			// Save and reload to reflect the final response in the UI
-			await stContext.saveChat();
-			await stContext.reloadCurrentChat();
+			const reloadOk = await SaveAndReloadChat(stContext, "re-summarisation");
 
 			await SwapBackFromSummaryProfile(stContext, useDifferentProfile, prevProfile, useDifferentApiPreset, prevPreset);
 
 			stContext.activateSendButtons();
 			ilsInstance.operationLock = false;
 
-			BringIntoView(msgIndex);
+			if (reloadOk)
+				BringIntoView(msgIndex);
 		}
 	},
 ];
@@ -715,7 +788,7 @@ function RefreshMessageElements(messageDiv, msgIndex)
 			const containerElement = messageDiv.querySelector(".ils_messages_container_root");
 			if (containerElement)
 			{
-				if (containerElement.getAttribute("msgCount") != msgObject.extra[kExtraDataKey][kOriginalMessagesKey].length)
+				if (containerElement.getAttribute("msgCount") != (ResolveOriginals(msgObject, stContext)?.length ?? 0))
 				{
 					existingOrigMsgDiv.remove();
 					return;
@@ -755,10 +828,11 @@ function GetMessageFromPath(path, stContext)
 
 	for (const index of subpath)
 	{
-		if (!HasOriginalMessages(msg))
+		const originals = ResolveOriginals(msg, stContext);
+		if (!originals)
 			return null;
 
-		msg = msg.extra[kExtraDataKey][kOriginalMessagesKey][index];
+		msg = originals[index];
 		if (!msg)
 			return null;
 	}
@@ -768,9 +842,7 @@ function GetMessageFromPath(path, stContext)
 
 function CreateOriginalMessagesContainer(msgIndex, msgObject, depth = 0, path = [])
 {
-	const originals = (msgObject.extra && msgObject.extra[kExtraDataKey] && Array.isArray(msgObject.extra[kExtraDataKey][kOriginalMessagesKey]))
-		? msgObject.extra[kExtraDataKey][kOriginalMessagesKey]
-		: [];
+	const originals = ResolveOriginals(msgObject, SillyTavern.getContext()) ?? [];
 
 	const containerRoot = document.createElement("div");
 	containerRoot.setAttribute("msgCount", originals.length);
@@ -991,9 +1063,7 @@ function HandleMessagesHeaderClick(containerHeaderDiv)
 		if (!msgObject)
 			return;
 
-		const messages = (msgObject.extra && msgObject.extra[kExtraDataKey] && Array.isArray(msgObject.extra[kExtraDataKey][kOriginalMessagesKey]))
-			? msgObject.extra[kExtraDataKey][kOriginalMessagesKey]
-			: [];
+		const messages = ResolveOriginals(msgObject, stContext) ?? [];
 
 		messages.forEach((orgiMsg, origIndex) =>
 		{
@@ -1064,9 +1134,31 @@ function MainClickHandler(e)
 	}
 }
 
-function OnChatChanged(data)
+async function OnChatChanged(data)
 {
-	ClearSelection(SillyTavern.getContext());
+	const stContext = SillyTavern.getContext();
+	ClearSelection(stContext);
+
+	// One-time migration of legacy chats: moves originals embedded in message
+	// `extra` into the chat metadata store and strips the copies SillyTavern's
+	// swipe sync duplicated into swipe_info (which is what bloated chat files).
+	// No-op (and no save) when there is nothing to migrate.
+	const ilsInstance = GetILSInstance();
+	if (ilsInstance.operationLock)
+		return;
+
+	try
+	{
+		if (MigrateChat(stContext))
+		{
+			await stContext.saveChat();
+			console.log("[ILS] Migrated legacy summary data to the chat metadata store.");
+		}
+	}
+	catch (e)
+	{
+		console.error("[ILS] Originals store migration failed:", e);
+	}
 }
 
 function OnMoreMsgLoaded(data)
@@ -1146,11 +1238,14 @@ async function RestoreCommand(namedArgs, unnamedArgs)
 		}
 		if (lastSummary > -1)
 		{
-			// TODO: move this into a separate function
-			let originals = stContext.chat[lastSummary].extra[kExtraDataKey][kOriginalMessagesKey];
+			const summaryMsg = stContext.chat[lastSummary];
+			const originals = ResolveOriginals(summaryMsg, stContext);
+			if (!originals)
+				break;
 
 			stContext.chat.splice(lastSummary + 1, 0, ...originals);
 			stContext.chat.splice(lastSummary, 1);
+			ReleaseOriginals(summaryMsg, stContext);
 			didRestore = true;
 		}
 		else
@@ -1161,15 +1256,14 @@ async function RestoreCommand(namedArgs, unnamedArgs)
 		--numToRestore;
 	}
 
+	let reloadOk = true;
 	if (didRestore)
-	{
-		await stContext.saveChat();
-		await stContext.reloadCurrentChat();
-	}
+		reloadOk = await SaveAndReloadChat(stContext, "restore");
 
 	stContext.activateSendButtons();
 	ilsInstance.operationLock = false;
-	ClearSelection(stContext);
+	if (reloadOk)
+		ClearSelection(SillyTavern.getContext());
 
 	return "";
 }
