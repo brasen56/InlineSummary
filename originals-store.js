@@ -126,14 +126,20 @@ function CollectReachableRefs(stContext, { exclude = null } = {})
 	return reachable;
 }
 
-// One-time migration + cleanup sweep over the current chat. Returns true if
-// anything changed (caller decides whether to save).
+// One-time, NON-DESTRUCTIVE migration sweep over the current chat. Returns true
+// if anything changed. Safe to run on a partially-loaded chat because it only
+// ever rewrites/augments the messages that ARE loaded — it never deletes store
+// data:
 //
 // 1. Moves legacy embedded OriginalMessages (at any nesting depth) into the
 //    metadata store, leaving a ref on the summary message.
 // 2. Strips ILS_Data duplicated into swipe_info[*].extra at any depth — these
 //    are pure bloat created by SillyTavern's swipe sync.
-// 3. Garbage-collects store entries no longer referenced by any message.
+//
+// Garbage-collection of dangling store entries used to live here, but it is
+// DESTRUCTIVE and unsafe on a partial load (an unloaded message's originals
+// look unreferenced). It now lives in GarbageCollectStore(), called only from
+// the guarded operation paths — never from the chat-open handler.
 export function MigrateChat(stContext)
 {
 	if (!Array.isArray(stContext.chat) || stContext.chat.length === 0)
@@ -196,8 +202,26 @@ export function MigrateChat(stContext)
 
 	stContext.chat.forEach(migrate);
 
-	// Garbage-collect dangling store entries (e.g. summary message deleted
-	// through the regular ST delete button, which bypasses our restore flow)
+	return changed;
+}
+
+// Garbage-collects store entries no longer referenced by any live message
+// (e.g. a summary deleted through ST's native delete button, which bypasses
+// our restore flow). Returns true if anything was removed.
+//
+// DESTRUCTIVE — only call this when the full chat is loaded. On a freshly
+// opened or partially-loaded chat a message that has not loaded yet would make
+// its store entry look unreferenced, and we would delete originals that are
+// still in use. It must therefore run only from the guarded operation paths
+// (see SaveAndReloadChat), never from the CHAT_CHANGED open handler.
+export function GarbageCollectStore(stContext)
+{
+	if (!Array.isArray(stContext.chat) || stContext.chat.length === 0)
+		return false;
+
+	const store = GetStore(stContext);
+	let changed = false;
+
 	const reachable = CollectReachableRefs(stContext);
 	for (const refId of Object.keys(store))
 	{

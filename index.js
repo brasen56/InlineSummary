@@ -70,6 +70,7 @@ import
 	StoreOriginals,
 	ReleaseOriginals,
 	MigrateChat,
+	GarbageCollectStore,
 } from './originals-store.js'
 
 // =========================
@@ -142,9 +143,10 @@ function IsChatSafeToSave(stContext)
 }
 
 // Save + reload guard. On very large chats reloadCurrentChat() can come back
-// with an empty chat array; any saveChat() after that point would overwrite
-// the chat file with the empty chat and destroy it. Returns false (and shows
-// an error) when that happens — callers must abort and NOT save again.
+// with fewer messages than were saved (an empty OR partially-loaded chat); any
+// saveChat() after that point would overwrite the chat file with the truncated
+// chat and destroy it. Returns false (and shows an error) when that happens —
+// callers must abort and NOT save again.
 async function SaveAndReloadChat(stContext, opName)
 {
 	// Pre-save guard: never write an empty/corrupted chat.
@@ -156,17 +158,39 @@ async function SaveAndReloadChat(stContext, opName)
 		return false;
 	}
 
+	// Deferred, guarded home for store garbage collection. GC is destructive,
+	// so it must never run on the chat-open path (where the chat may only be
+	// partially loaded). It runs here instead, during an explicit user
+	// operation on a chat that is actually loaded. Wrapped so a GC hiccup can
+	// never block the save itself — persisting the chat matters more than the
+	// housekeeping.
+	try
+	{
+		GarbageCollectStore(stContext);
+	}
+	catch (e)
+	{
+		console.error("[ILS] Store garbage collection failed:", e);
+	}
+
+	// We just spliced the chat into its final shape; this is exactly the number
+	// of messages we are about to write to disk and expect to read back.
 	const expectedLength = stContext.chat.length;
 	await stContext.saveChat();
 	await stContext.reloadCurrentChat();
 
-	// Post-reload guard: if the reload came back empty, abort and do NOT save again.
+	// Post-reload guard: the reload must come back with at least as many messages
+	// as we saved. A shorter array means the reload was empty or only partially
+	// loaded (common on very large chats). The save already wrote the correct
+	// file, so we abort here and refuse to let anything save the truncated chat
+	// back over it.
 	const freshContext = SillyTavern.getContext();
-	if (expectedLength > 0 && freshContext.chat.length === 0)
+	if (freshContext.chat.length < expectedLength)
 	{
-		ShowError("[ILS] Chat came back EMPTY after reloading during " + opName + ".\n"
+		ShowError("[ILS] Chat came back SHORT after reloading during " + opName + ".\n"
+			+ "Expected " + expectedLength + " messages but only " + freshContext.chat.length + " loaded.\n"
 			+ "The chat was saved correctly before the reload, but to avoid overwriting it "
-			+ "the operation has been aborted. Refresh the page (F5) to reload the chat.");
+			+ "with a truncated copy the operation has been aborted. Refresh the page (F5) to reload the chat.");
 		return false;
 	}
 	return true;
@@ -1169,26 +1193,26 @@ async function OnChatChanged(data)
 	// One-time migration of legacy chats: moves originals embedded in message
 	// `extra` into the chat metadata store and strips the copies SillyTavern's
 	// swipe sync duplicated into swipe_info (which is what bloated chat files).
-	// No-op (and no save) when there is nothing to migrate.
+	//
+	// This fires on chat open, when a very large chat may not have finished
+	// loading — and we cannot tell a genuinely small chat from a partially
+	// loaded one. So we migrate IN MEMORY ONLY and deliberately do NOT save
+	// here:
+	//   - MigrateChat is non-destructive (additive), so running it on a partial
+	//     chat cannot lose data.
+	//   - saveChat() on a truncated chat would overwrite the good file, so we
+	//     never trigger a save from this path.
+	// The in-memory migration is persisted later by the next guarded operation
+	// (SaveAndReloadChat) or by SillyTavern's own autosave once the user acts.
+	// Destructive store garbage-collection is likewise deferred to those
+	// guarded paths.
 	const ilsInstance = GetILSInstance();
 	if (ilsInstance.operationLock)
 		return;
 
 	try
 	{
-		if (MigrateChat(stContext))
-		{
-			// Guard against the same empty-reload corruption that destroyed
-			// chats before: never save if the chat array is empty/invalid.
-			if (!IsChatSafeToSave(stContext))
-			{
-				ShowError("[ILS] Refused to save after migration because the chat array is empty or invalid.\n"
-					+ "The migration changes were discarded. Refresh the page (F5) to reload the chat.");
-				return;
-			}
-			await stContext.saveChat();
-			console.log("[ILS] Migrated legacy summary data to the chat metadata store.");
-		}
+		MigrateChat(stContext);
 	}
 	catch (e)
 	{
