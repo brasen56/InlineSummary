@@ -134,16 +134,33 @@ function HasOriginalMessages(msgObject)
 	return IsSummaryMessage(msgObject);
 }
 
+// Returns true if the chat array looks valid and safe to save.
+// Prevents writing a 0-byte / empty chat file that would destroy the chat.
+function IsChatSafeToSave(stContext)
+{
+	return Array.isArray(stContext.chat) && stContext.chat.length > 0;
+}
+
 // Save + reload guard. On very large chats reloadCurrentChat() can come back
 // with an empty chat array; any saveChat() after that point would overwrite
 // the chat file with the empty chat and destroy it. Returns false (and shows
 // an error) when that happens — callers must abort and NOT save again.
 async function SaveAndReloadChat(stContext, opName)
 {
+	// Pre-save guard: never write an empty/corrupted chat.
+	if (!IsChatSafeToSave(stContext))
+	{
+		ShowError("[ILS] Refused to save during " + opName + " because the chat array is empty or invalid.\n"
+			+ "This prevents a corrupted/empty file from overwriting the chat on disk.\n"
+			+ "Refresh the page (F5) to reload the chat from disk.");
+		return false;
+	}
+
 	const expectedLength = stContext.chat.length;
 	await stContext.saveChat();
 	await stContext.reloadCurrentChat();
 
+	// Post-reload guard: if the reload came back empty, abort and do NOT save again.
 	const freshContext = SillyTavern.getContext();
 	if (expectedLength > 0 && freshContext.chat.length === 0)
 	{
@@ -198,6 +215,13 @@ async function BringIntoView(msgIndex)
 	await Sleep(100);
 
 	const stContext = SillyTavern.getContext();
+
+	// Validate the index is within the current chat bounds.
+	// After reloadCurrentChat() the chat array/DOM may not be fully ready yet,
+	// which causes "/chat-jump: N. Max index: 0" warnings.
+	if (!Array.isArray(stContext.chat) || msgIndex < 0 || msgIndex >= stContext.chat.length)
+		return;
+
 	await stContext.executeSlashCommandsWithOptions(`/chat-scrollto ${msgIndex}`);
 }
 
@@ -254,7 +278,7 @@ async function SwapBackFromSummaryProfile(stContext, useDifferentProfile, prevPr
 		const swapResult = await stContext.executeSlashCommandsWithOptions("/profile " + prevProfile);
 		if (swapResult.isError)
 		{
-			ShowError("Failed to restore connection profile to:\n" + gSettings.profileName + "\nPlease check the profile manually.");
+			ShowError("Failed to restore connection profile to:\n" + prevProfile + "\nPlease check the profile manually.");
 		}
 	}
 
@@ -263,7 +287,7 @@ async function SwapBackFromSummaryProfile(stContext, useDifferentProfile, prevPr
 		const swapResult = await stContext.executeSlashCommandsWithOptions("/preset " + prevPreset);
 		if (swapResult.isError)
 		{
-			ShowError("Failed to restore preset to:\n" + gSettings.profileName + "\nPlease check the preset manually.");
+			ShowError("Failed to restore preset to:\n" + prevPreset + "\nPlease check the preset manually.");
 		}
 	}
 }
@@ -352,7 +376,10 @@ async function GenerateSummaryAI()
 	const FindSummaryIndex = () => stContext.chat.findIndex(m => m?.extra?.[kExtraDataKey]?.[kRefKey] === summaryRefId);
 
 	let summaryIndex = FindSummaryIndex();
-	await BringIntoView(summaryIndex);
+	// Don't scroll yet — the chat DOM may not be ready, and BringIntoView now
+	// validates bounds. We'll scroll again after the final reload.
+	if (summaryIndex > -1)
+		await BringIntoView(summaryIndex);
 
 	// Find and update the HTML element for the summary message with a loading spinner
 	if (summaryIndex > -1)
@@ -399,7 +426,7 @@ async function GenerateSummaryAI()
 
 	if (finalReloadOk)
 	{
-		BringIntoView(summaryIndex);
+		await BringIntoView(summaryIndex);
 		ClearSelection(SillyTavern.getContext());
 	}
 
@@ -438,7 +465,7 @@ async function GenerateSummaryManual()
 
 	if (reloadOk)
 	{
-		BringIntoView(selection.start);
+		await BringIntoView(selection.start);
 		ClearSelection(SillyTavern.getContext());
 	}
 	ilsInstance.operationLock = false;
@@ -632,11 +659,11 @@ const kHeaderButtons = [
 			stContext.activateSendButtons();
 			ilsInstance.operationLock = false;
 
-			if (reloadOk)
-			{
-				ClearSelection(SillyTavern.getContext());
-				BringIntoView(msgIndex);
-			}
+		if (reloadOk)
+		{
+			ClearSelection(SillyTavern.getContext());
+			await BringIntoView(msgIndex);
+		}
 		}
 	},
 	// Regenerate
@@ -726,8 +753,8 @@ const kHeaderButtons = [
 			stContext.activateSendButtons();
 			ilsInstance.operationLock = false;
 
-			if (reloadOk)
-				BringIntoView(msgIndex);
+		if (reloadOk)
+			await BringIntoView(msgIndex);
 		}
 	},
 ];
@@ -976,7 +1003,7 @@ function CreateOriginalMessageBody(msgIndex, msgObject, stContext, depth = 0, pa
 	{
 		const tokenDisp = document.createElement("div");
 		tokenDisp.className = "tokenCounterDisplay";
-		tokenDisp.textContent = (msgObject.extra.token_count ?? "--") + "t";
+		tokenDisp.textContent = (msgObject?.extra?.token_count ?? "--") + "t";
 		headerRow.appendChild(tokenDisp);
 
 		headerRow.appendChild(OrigMsgHeaderSeparator(depth));
@@ -1151,6 +1178,14 @@ async function OnChatChanged(data)
 	{
 		if (MigrateChat(stContext))
 		{
+			// Guard against the same empty-reload corruption that destroyed
+			// chats before: never save if the chat array is empty/invalid.
+			if (!IsChatSafeToSave(stContext))
+			{
+				ShowError("[ILS] Refused to save after migration because the chat array is empty or invalid.\n"
+					+ "The migration changes were discarded. Refresh the page (F5) to reload the chat.");
+				return;
+			}
 			await stContext.saveChat();
 			console.log("[ILS] Migrated legacy summary data to the chat metadata store.");
 		}
@@ -1177,6 +1212,9 @@ async function OnMessageEdited(data)
 
 	const stContext = SillyTavern.getContext();
 	const msg = GetMessageByIndex(msgIdx, stContext);
+
+	if (!msg)
+		return;
 
 	if (HasOriginalMessages(msg))
 		msg.extra.token_count = await stContext.getTokenCountAsync(msg.mes);

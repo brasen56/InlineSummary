@@ -154,6 +154,8 @@ export async function MakeSummaryPrompt(msgIndex, numMsgAfterSummary, originalMe
 	for (let i = msgIndex - 1; i >= histContextStart; --i)
 	{
 		const msg = GetMessageByIndex(i, stContext);
+		if (!msg)
+			continue;
 
 		if (!msg.is_system)
 		{
