@@ -333,6 +333,29 @@ async function PopulateSummaryMessage(stContext, summaryMsg, msgText, msgReasoni
 	summaryMsg.extra.token_count = await stContext.getTokenCountAsync(summaryMsg.mes);
 }
 
+// After a connection-profile swap SillyTavern reloads the current chat. On a
+// large chat that reload is briefly asynchronous: the chat array can be empty or
+// partial for a moment. Reading/slicing it during that window yields an empty
+// range (a bogus "No messages to summarise") or risks splicing a truncated chat.
+// This waits until the chat has reloaded back to at least its expected length and
+// returns a fresh context, or null if it never recovers (e.g. an oversized chat
+// that always reloads short - the caller must then abort, never corrupt).
+async function WaitForChatReady(expectedLength, timeoutMs = 10000)
+{
+	const start = Date.now();
+	while (true)
+	{
+		const stContext = SillyTavern.getContext();
+		if (Array.isArray(stContext.chat) && stContext.chat.length >= expectedLength)
+			return stContext;
+
+		if (Date.now() - start >= timeoutMs)
+			return null;
+
+		await Sleep(50);
+	}
+}
+
 async function GenerateSummaryAI()
 {
 	let stContext = SillyTavern.getContext();
@@ -347,6 +370,10 @@ async function GenerateSummaryAI()
 	ilsInstance.operationLock = true;
 	stContext.deactivateSendButtons();
 
+	// Remember the chat length before swapping; the profile swap reloads the chat
+	// and we need to know when it has fully come back (see WaitForChatReady).
+	const expectedChatLen = stContext.chat.length;
+
 	// Swap Profile
 	const { success, useDifferentProfile, prevProfile, useDifferentApiPreset, prevPreset } = await SwapToSummaryProfile(stContext, ilsInstance);
 
@@ -357,9 +384,33 @@ async function GenerateSummaryAI()
 		return false;
 	}
 
-	// Prepare original messages and prompt
+	// The profile swap reloads the current chat asynchronously. On large chats the
+	// chat array is briefly empty/partial; slicing it now would yield an empty range
+	// and a bogus "No messages to summarise" error. Wait for it to settle first.
+	stContext = await WaitForChatReady(expectedChatLen);
+	if (!stContext)
+	{
+		ShowError("[ILS] The chat did not finish reloading after switching the summary connection profile, so summarisation was aborted (nothing was changed).\n"
+			+ "This usually means the chat file is very large. Shrink the chat, or turn off the summary connection-profile option for this chat.");
+		await SwapBackFromSummaryProfile(SillyTavern.getContext(), useDifferentProfile, prevProfile, useDifferentApiPreset, prevPreset);
+		SillyTavern.getContext().activateSendButtons();
+		ilsInstance.operationLock = false;
+		return false;
+	}
+
+	// Prepare original messages and prompt from the now-stable chat.
 	const originalMessages = stContext.chat.slice(selection.start, selection.end + 1);
-	const { promptOk, promptText, promptError } = await MakeSummaryPrompt(selection.start, stContext.chat.length - (selection.end + 1), originalMessages, stContext, gSettings);
+	const numMsgAfter = stContext.chat.length - (selection.end + 1);
+
+	if (originalMessages.length === 0)
+	{
+		ShowError("[ILS] The selected range is empty - nothing to summarise. Re-select the messages and try again.");
+		stContext.activateSendButtons();
+		ilsInstance.operationLock = false;
+		return false;
+	}
+
+	const { promptOk, promptText, promptError } = await MakeSummaryPrompt(selection.start, numMsgAfter, originalMessages, stContext, gSettings);
 
 	if (!promptOk)
 	{
@@ -374,6 +425,24 @@ async function GenerateSummaryAI()
 
 	// create empty summary message while generation runs
 	const newSummaryMsg = await CreateEmptySummaryMessage(originalMessages, stContext);
+
+	// Re-acquire and verify the originals are still exactly where we sliced them
+	// before mutating the chat. If anything shifted them (e.g. a late reload), abort
+	// cleanly rather than splicing blind and corrupting the chat.
+	stContext = SillyTavern.getContext();
+	const intact = stContext.chat[selection.start] === originalMessages[0]
+		&& stContext.chat[selection.end] === originalMessages[originalMessages.length - 1];
+
+	if (!intact)
+	{
+		ShowError("[ILS] The chat shifted unexpectedly mid-summarisation, so the summary was not applied (nothing was saved).\n"
+			+ "Try again - if it persists on a large chat, turn off the summary connection-profile option.");
+		await FinishGenerate(stContext, genStart);
+		await SwapBackFromSummaryProfile(stContext, useDifferentProfile, prevProfile, useDifferentApiPreset, prevPreset);
+		stContext.activateSendButtons();
+		ilsInstance.operationLock = false;
+		return false;
+	}
 
 	// Delete Originals
 	stContext.chat.splice(selection.start, originalMessages.length);
@@ -711,6 +780,13 @@ const kHeaderButtons = [
 			ilsInstance.operationLock = true;
 			stContext.deactivateSendButtons();
 
+			// Capture the summary's store ref and the chat length before swapping the
+			// connection profile. The swap reloads the chat, which replaces the
+			// summaryMsg object captured above (writing to it afterwards would be lost
+			// when the live chat is saved) and can momentarily empty the chat.
+			const summaryRef = summaryMsg.extra?.[kExtraDataKey]?.[kRefKey];
+			const expectedChatLen = stContext.chat.length;
+
 			// Swap Profile
 			const { success, useDifferentProfile, prevProfile, useDifferentApiPreset, prevPreset } = await SwapToSummaryProfile(stContext, ilsInstance);
 
@@ -721,7 +797,37 @@ const kHeaderButtons = [
 				return;
 			}
 
-			const originalMessages = ResolveOriginals(summaryMsg, stContext);
+			// Wait for the swap's chat reload to settle, then re-find the LIVE summary
+			// object by its ref so the regenerated text lands on the message that
+			// actually gets saved (not the detached pre-swap copy).
+			stContext = await WaitForChatReady(expectedChatLen);
+			if (!stContext)
+			{
+				ShowError("[ILS] The chat did not finish reloading after switching the summary connection profile, so re-summarisation was aborted (nothing was changed).\n"
+					+ "This usually means the chat file is very large. Shrink the chat, or turn off the summary connection-profile option for this chat.");
+				await SwapBackFromSummaryProfile(SillyTavern.getContext(), useDifferentProfile, prevProfile, useDifferentApiPreset, prevPreset);
+				SillyTavern.getContext().activateSendButtons();
+				ilsInstance.operationLock = false;
+				return;
+			}
+
+			let liveIndex = msgIndex;
+			if (typeof summaryRef === "string")
+				liveIndex = stContext.chat.findIndex(m => m?.extra?.[kExtraDataKey]?.[kRefKey] === summaryRef);
+			else if (stContext.chat[msgIndex] !== summaryMsg)
+				liveIndex = stContext.chat.indexOf(summaryMsg);
+
+			if (liveIndex === -1 || !IsSummaryMessage(stContext.chat[liveIndex]))
+			{
+				ShowError("[ILS] Could not re-locate the summary after the profile swap, so re-summarisation was aborted (nothing was changed).");
+				await SwapBackFromSummaryProfile(stContext, useDifferentProfile, prevProfile, useDifferentApiPreset, prevPreset);
+				stContext.activateSendButtons();
+				ilsInstance.operationLock = false;
+				return;
+			}
+			const liveSummaryMsg = stContext.chat[liveIndex];
+
+			const originalMessages = ResolveOriginals(liveSummaryMsg, stContext);
 			if (!originalMessages)
 			{
 				ShowError("[ILS] Could not resolve the original messages for this summary.");
@@ -730,7 +836,7 @@ const kHeaderButtons = [
 				ilsInstance.operationLock = false;
 				return;
 			}
-			const { promptOk, promptText, promptError } = await MakeSummaryPrompt(msgIndex, stContext.chat.length - (msgIndex + 1), originalMessages, stContext, gSettings);
+			const { promptOk, promptText, promptError } = await MakeSummaryPrompt(liveIndex, stContext.chat.length - (liveIndex + 1), originalMessages, stContext, gSettings);
 
 			if (!promptOk)
 			{
@@ -743,9 +849,9 @@ const kHeaderButtons = [
 			// Start LLM generation asynchronously without awaiting yet
 			let genStart = await StartGenerate(stContext, promptText, gSettings.tokenLimit);
 
-			summaryMsg.extra[kExtraDataKey][kMessageEstimatedTokenCountKey] = await Promise.all(originalMessages.map(item => stContext.getTokenCountAsync(item.mes)));
+			liveSummaryMsg.extra[kExtraDataKey][kMessageEstimatedTokenCountKey] = await Promise.all(originalMessages.map(item => stContext.getTokenCountAsync(item.mes)));
 
-			const summaryMsgElement = document.querySelector(`.mes[mesid="${msgIndex}"]`);
+			const summaryMsgElement = document.querySelector(`.mes[mesid="${liveIndex}"]`);
 			if (summaryMsgElement)
 			{
 				// Clear reasoning element to make it neater.
@@ -767,7 +873,7 @@ const kHeaderButtons = [
 			// Now await for the LLM response to complete
 			let genResponse = await FinishGenerate(stContext, genStart);
 
-			await PopulateSummaryMessage(stContext, summaryMsg, genResponse.mainMsg, genResponse.reasoning);
+			await PopulateSummaryMessage(stContext, liveSummaryMsg, genResponse.mainMsg, genResponse.reasoning);
 
 			// Save and reload to reflect the final response in the UI
 			const reloadOk = await SaveAndReloadChat(stContext, "re-summarisation");
@@ -778,7 +884,7 @@ const kHeaderButtons = [
 			ilsInstance.operationLock = false;
 
 		if (reloadOk)
-			await BringIntoView(msgIndex);
+			await BringIntoView(liveIndex);
 		}
 	},
 ];
