@@ -1,5 +1,14 @@
 # Full Changelog
 
+#### v1.2.2
+Added a feature to flatten summarize. Some users had over 250mb chat sizes; this will permanetely delete those messages and reduce file size. Use with caution
+
+#### v1.2.1
+Added multiple guards to prevent chat corruption and other issues. See corruption_guard for details
+
+#### v1.2.0
+Added guards to prevent chat mutation that overwrote entire chat history.
+
 #### v1.1.9
 Streaming support for Text Completion API. It uses the setting from the preset and will allow larger reply sizes for certain LLM providers.
 

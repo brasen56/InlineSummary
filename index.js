@@ -96,6 +96,25 @@ function MakeSpinner()
 	return spinner;
 }
 
+// Shows a yes/no confirmation dialog. Prefers SillyTavern's Popup so it matches
+// the UI theme; falls back to the native confirm() if that API is unavailable.
+async function ConfirmDialog(title, htmlText)
+{
+	const stContext = SillyTavern.getContext();
+	try
+	{
+		if (stContext.Popup?.show?.confirm)
+			return !!(await stContext.Popup.show.confirm(title, htmlText));
+		if (stContext.callGenericPopup && stContext.POPUP_TYPE)
+			return !!(await stContext.callGenericPopup(`<h3>${title}</h3>${htmlText}`, stContext.POPUP_TYPE.CONFIRM));
+	}
+	catch (e)
+	{
+		console.error("[ILS] Popup failed, falling back to native confirm:", e);
+	}
+	return window.confirm(title + "\n\n" + htmlText.replaceAll("<br>", "\n").replace(/<[^>]*>/g, ""));
+}
+
 // =========================
 // Selection Helpers
 // =========================
@@ -133,6 +152,39 @@ function IsValidRangeSelection(selection)
 function HasOriginalMessages(msgObject)
 {
 	return IsSummaryMessage(msgObject);
+}
+
+// Counts every message that would be discarded by flattening a summary:
+// its direct originals plus, recursively, the originals of any nested
+// summaries inside them. Cycle-safe via the visited ref set.
+function CountFlattenedMessages(msgObject, stContext)
+{
+	let count = 0;
+	const seenRefs = new Set();
+
+	const walk = (msg) =>
+	{
+		const refId = msg?.extra?.[kExtraDataKey]?.[kRefKey];
+		if (typeof refId === "string")
+		{
+			if (seenRefs.has(refId))
+				return;
+			seenRefs.add(refId);
+		}
+
+		const originals = ResolveOriginals(msg, stContext);
+		if (!Array.isArray(originals))
+			return;
+
+		for (const orig of originals)
+		{
+			count++;
+			walk(orig);
+		}
+	};
+
+	walk(msgObject);
+	return count;
 }
 
 // Returns true if the chat array looks valid and safe to save.
@@ -184,11 +236,18 @@ async function SaveAndReloadChat(stContext, opName)
 	// loaded (common on very large chats). The save already wrote the correct
 	// file, so we abort here and refuse to let anything save the truncated chat
 	// back over it.
-	const freshContext = SillyTavern.getContext();
-	if (freshContext.chat.length < expectedLength)
+	//
+	// reloadCurrentChat() can resolve BEFORE the chat array has fully repopulated
+	// (async lazy-load), so checking the length immediately gives a false "came
+	// back short" that aborts a perfectly good save and reverts the UI to a stale
+	// state. Wait for it to settle back to the expected length first; only treat it
+	// as truncated if it never recovers within the timeout.
+	const freshContext = await WaitForChatReady(expectedLength);
+	if (!freshContext)
 	{
+		const loaded = SillyTavern.getContext()?.chat?.length ?? 0;
 		ShowError("[ILS] Chat came back SHORT after reloading during " + opName + ".\n"
-			+ "Expected " + expectedLength + " messages but only " + freshContext.chat.length + " loaded.\n"
+			+ "Expected " + expectedLength + " messages but only " + loaded + " loaded.\n"
 			+ "The chat was saved correctly before the reload, but to avoid overwriting it "
 			+ "with a truncated copy the operation has been aborted. Refresh the page (F5) to reload the chat.");
 		return false;
@@ -885,6 +944,62 @@ const kHeaderButtons = [
 
 		if (reloadOk)
 			await BringIntoView(liveIndex);
+		}
+	},
+	// Flatten Summary (keep text, permanently discard stored originals)
+	{
+		className: "ils_hdr_btn_flatten",
+		icon: "fa-layer-group",
+		title: "Flatten: Keep Summary Text, Permanently Delete Stored Originals",
+
+		async OnClick(msgIndex)
+		{
+			const ilsInstance = GetILSInstance();
+			if (ilsInstance.operationLock)
+				return;
+
+			const stContext = SillyTavern.getContext();
+			const summaryMsg = GetMessageByIndex(msgIndex, stContext);
+			if (!IsSummaryMessage(summaryMsg))
+				return;
+
+			const discardCount = CountFlattenedMessages(summaryMsg, stContext);
+			const confirmed = await ConfirmDialog("Flatten Summary?",
+				`This keeps the summary text as a normal chat message, but <b>permanently deletes the ${discardCount} original message(s)</b> stored inside it (including any nested summaries and their originals).<br><br>`
+				+ `Restore will no longer be possible for this summary. This cannot be undone.`);
+			if (!confirmed)
+				return;
+
+			ilsInstance.operationLock = true;
+			stContext.deactivateSendButtons();
+
+			// Turn the summary into a plain message: drop the ILS data (ref +
+			// token estimates). The store entries it referenced — and any
+			// entries only reachable through them — become unreferenced, and
+			// GarbageCollectStore inside SaveAndReloadChat deletes them.
+			delete summaryMsg.extra[kExtraDataKey];
+
+			// Also drop the ref copies SillyTavern's swipe sync put into
+			// swipe_info so no stale ILS data lingers on the message.
+			if (Array.isArray(summaryMsg.swipe_info))
+			{
+				for (const swipeInfo of summaryMsg.swipe_info)
+				{
+					if (swipeInfo?.extra?.[kExtraDataKey])
+						delete swipeInfo.extra[kExtraDataKey];
+				}
+			}
+
+			const reloadOk = await SaveAndReloadChat(stContext, "flatten");
+
+			stContext.activateSendButtons();
+			ilsInstance.operationLock = false;
+
+			if (reloadOk)
+			{
+				ClearSelection(SillyTavern.getContext());
+				await BringIntoView(msgIndex);
+			}
 		}
 	},
 ];
