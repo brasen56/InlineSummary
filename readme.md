@@ -36,6 +36,16 @@ Usage: `x` specifies how many summaries to restore.<br>
 ##### Examples:
 * `/ils-restore 5` - restores original messages from 5 latest summaries.
 
+## Extension Events
+Inline Summary emits several events through SillyTavern's event system so other extensions or scripts can react to the summary workflow.
+
+- `ILS_StartMsgSelected` - emitted when the summary start message is selected. Payload: `{ msgIndex }`
+- `ILS_EndMsgSelected` - emitted when the summary end message is selected. Payload: `{ msgIndex }`
+- `ILS_SelectionCleared` - emitted when the current selection is cleared. Payload: `{}`
+- `ILS_SummaryAdded` - emitted after a summary is created or regenerated. Payload: `{ msgIndex, originalMessages, isManual, isRegenerate }`
+- `ILS_RestoreOriginalsBegin` - emitted just before the original messages are restored. Payload: `{ msgIndex }`
+- `ILS_RestoreOriginalsEnd` - emitted after the restore operation completes. Payload: `{ msgIndex }`
+
 ## How does it work?
 When a range is selected, the extension creates a new empty summary message and inserts it into the chat.<br>
 The selected messages are stored in the `extra` data field of the new summary message.<br>
@@ -64,9 +74,11 @@ Settings in the Extension settings menu:
 | Use specified Connection Profile | Use the connection profile selected in the dropdown for generating summaries |
 | Use specified API Preset | Use the API Preset selected in the dropdown for generating summaries |
 | Auto Scroll to summarised message | Whether or not automatically scroll chat to the summarised message, summary generation causes that to refresh, and SillyTavern's default behaviour is to scroll to tbe bottom |
-| Enable Regex when summarising messages | Run Regex when on the prompt generation summary |
-| Enable Regex on final summary | Run Regex on the summary after it was generated |
+| Enable Regex when summarising messages | Run Regex on the prompt during summary generation |
+| Enable Regex on final summary | Run Regex on the summary after it has been generated |
+| Enable Multi Message Prompt | Uses multiple messages for the summary generation prompt. Otherwise all prompt text is merged into one user message. |
 | Summary message sender name | Summary messages can have custom sender name, it can either be: User, Character or Custom. If your preset includes name prefixes, using a custom name might hint LLM that specific message is a summary |
+| Restore legacy summary messages | Restores legacy summaries that were generated using Inline Summary versions before v1.2. This may slow down loading older chats and can be disabled once you've recovered all your older chats. |
 
 ## FAQ
 
@@ -105,18 +117,18 @@ This specific style hides the Message Actions buttons from older messages, which
 
 ## Changelog
 
+#### v1.2.2
+Added event hooks for selection, summary creation, and restore actions so other extensions can respond to the summary workflow.
+
+#### v1.2.1
+Added an option to use multiple messages as the summary prompt. This should make the prompt respect the "Character Names Behavior" setting.
+
+#### v1.2.0
+Fixed original message data being duplicated in the saved chat files leading to file size bloat. A recovery step will run when loading old chats to remove duplicates and move data where it won't get duplicated (can be disabled in options).<br>
+Added some error checking to improve rare but critical scenarios where SillyTavern might fail saving chat.
+
 #### v1.1.9
 Streaming support for Text Completion API. It uses the setting from the preset and will allow larger reply sizes for certain LLM providers.
-
-#### v1.1.8
-Fixed missing fucntion import causing an exception.<br>
-Change summary role from System to User to stop strict modes inserting extra message.
-
-#### v1.1.7
-Fixed v1.1.6 changes not workin with strict/semi-strict modes
-
-#### v1.1.6
-Streaming support for OpenAI API. It uses the setting from the preset and will allow larger reply sizes for certain LLM providers.
 
 ### Previous Changes
 See `changelog.md`

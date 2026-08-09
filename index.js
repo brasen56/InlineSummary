@@ -125,10 +125,11 @@ function GetSelection(stContext)
 	return stContext.chatMetadata.ils_selection;
 }
 
-function ClearSelection(stContext)
+function ClearSelection(stContext, refresh = true)
 {
 	stContext.chatMetadata.ils_selection = { start: null, end: null };
-	RefreshAllMessageButtons();
+	if (refresh)
+		RefreshAllMessageButtons();
 }
 
 function IsMsgInRange(msgIndex, selection)
@@ -469,7 +470,7 @@ async function GenerateSummaryAI()
 		return false;
 	}
 
-	const { promptOk, promptText, promptError } = await MakeSummaryPrompt(selection.start, numMsgAfter, originalMessages, stContext, gSettings);
+	const { promptOk, promptMsg, promptError } = await MakeSummaryPrompt(selection.start, numMsgAfter, originalMessages, stContext, gSettings);
 
 	if (!promptOk)
 	{
@@ -480,7 +481,7 @@ async function GenerateSummaryAI()
 	}
 
 	// Start LLM generation asynchronously without awaiting yet
-	let genStart = await StartGenerate(stContext, promptText, gSettings.tokenLimit);
+	let genStart = await StartGenerate(stContext, promptMsg, gSettings.tokenLimit);
 
 	// create empty summary message while generation runs
 	const newSummaryMsg = await CreateEmptySummaryMessage(originalMessages, stContext);
@@ -568,6 +569,17 @@ async function GenerateSummaryAI()
 
 	await PopulateSummaryMessage(stContext, stContext.chat[summaryIndex], genResponse.mainMsg, genResponse.reasoning);
 
+	await stContext.eventSource.emit("ILS_SummaryAdded", {
+		msgIndex: summaryIndex,
+		originalMessages,
+		isManual: false,
+		isRegenerate: false,
+	});
+
+	// Persist the cleared selection with the final guarded save. The visible
+	// buttons are refreshed after the reload has rebuilt the chat DOM.
+	ClearSelection(stContext, false);
+
 	// Save and reload to reflect the final response in the UI
 	const finalReloadOk = await SaveAndReloadChat(stContext, "summarisation");
 
@@ -613,6 +625,15 @@ async function GenerateSummaryManual()
 	// Add Summary
 	stContext.chat.splice(selection.start, 0, newSummaryMsg);
 
+	await stContext.eventSource.emit("ILS_SummaryAdded", {
+		msgIndex: selection.start,
+		originalMessages,
+		isManual: true,
+		isRegenerate: false,
+	});
+
+	ClearSelection(stContext, false);
+
 	const reloadOk = await SaveAndReloadChat(stContext, "manual summarisation");
 
 	if (reloadOk)
@@ -635,7 +656,7 @@ const kMsgActionButtons = [
 		icon: "fa-arrow-right-to-bracket",
 		title: "Select Summary End",
 
-		OnClick(msgIndex)
+		async OnClick(msgIndex)
 		{
 			if (IsOperationLockEngaged())
 				return;
@@ -644,6 +665,8 @@ const kMsgActionButtons = [
 			const selection = GetSelection(stContext);
 			selection.end = msgIndex;
 			RefreshAllMessageButtons();
+
+			await stContext.eventSource.emit("ILS_EndMsgSelected", { msgIndex });
 		},
 
 		GetColor(msgIndex)
@@ -665,7 +688,7 @@ const kMsgActionButtons = [
 		icon: "fa-arrow-right-from-bracket",
 		title: "Select Summary Start",
 
-		OnClick(msgIndex)
+		async OnClick(msgIndex)
 		{
 			if (IsOperationLockEngaged())
 				return;
@@ -674,6 +697,8 @@ const kMsgActionButtons = [
 			const selection = GetSelection(stContext);
 			selection.start = msgIndex;
 			RefreshAllMessageButtons();
+
+			await stContext.eventSource.emit("ILS_StartMsgSelected", { msgIndex });
 		},
 
 		GetColor(msgIndex)
@@ -702,13 +727,15 @@ const kMsgActionButtons = [
 			return IsMsgInRange(msgIndex, selection) || selection.start === msgIndex || selection.end === msgIndex;
 		},
 
-		OnClick(msgIndex)
+		async OnClick(msgIndex)
 		{
 			if (IsOperationLockEngaged())
 				return;
 
 			const stContext = SillyTavern.getContext();
 			ClearSelection(stContext);
+
+			await stContext.eventSource.emit("ILS_SelectionCleared", {});
 		},
 
 		GetColor(msgIndex)
@@ -794,6 +821,8 @@ const kHeaderButtons = [
 			ilsInstance.operationLock = true;
 			stContext.deactivateSendButtons();
 
+			await stContext.eventSource.emit("ILS_RestoreOriginalsBegin", { msgIndex });
+
 			const summaryMsg = GetMessageByIndex(msgIndex, stContext);
 
 			// Technically this being false should be an error, since we shouldn't be able to click restore
@@ -806,16 +835,19 @@ const kHeaderButtons = [
 				ReleaseOriginals(summaryMsg, stContext);
 			}
 
+			ClearSelection(stContext, false);
+			await stContext.eventSource.emit("ILS_RestoreOriginalsEnd", { msgIndex });
+
 			const reloadOk = await SaveAndReloadChat(stContext, "restore");
 
 			stContext.activateSendButtons();
 			ilsInstance.operationLock = false;
 
-		if (reloadOk)
-		{
-			ClearSelection(SillyTavern.getContext());
-			await BringIntoView(msgIndex);
-		}
+			if (reloadOk)
+			{
+				ClearSelection(SillyTavern.getContext());
+				await BringIntoView(msgIndex);
+			}
 		}
 	},
 	// Regenerate
@@ -895,7 +927,7 @@ const kHeaderButtons = [
 				ilsInstance.operationLock = false;
 				return;
 			}
-			const { promptOk, promptText, promptError } = await MakeSummaryPrompt(liveIndex, stContext.chat.length - (liveIndex + 1), originalMessages, stContext, gSettings);
+			const { promptOk, promptMsg, promptError } = await MakeSummaryPrompt(liveIndex, stContext.chat.length - (liveIndex + 1), originalMessages, stContext, gSettings);
 
 			if (!promptOk)
 			{
@@ -906,7 +938,7 @@ const kHeaderButtons = [
 			}
 
 			// Start LLM generation asynchronously without awaiting yet
-			let genStart = await StartGenerate(stContext, promptText, gSettings.tokenLimit);
+			let genStart = await StartGenerate(stContext, promptMsg, gSettings.tokenLimit);
 
 			liveSummaryMsg.extra[kExtraDataKey][kMessageEstimatedTokenCountKey] = await Promise.all(originalMessages.map(item => stContext.getTokenCountAsync(item.mes)));
 
@@ -934,6 +966,13 @@ const kHeaderButtons = [
 
 			await PopulateSummaryMessage(stContext, liveSummaryMsg, genResponse.mainMsg, genResponse.reasoning);
 
+			await stContext.eventSource.emit("ILS_SummaryAdded", {
+				msgIndex: liveIndex,
+				originalMessages,
+				isManual: false,
+				isRegenerate: true,
+			});
+
 			// Save and reload to reflect the final response in the UI
 			const reloadOk = await SaveAndReloadChat(stContext, "re-summarisation");
 
@@ -942,8 +981,8 @@ const kHeaderButtons = [
 			stContext.activateSendButtons();
 			ilsInstance.operationLock = false;
 
-		if (reloadOk)
-			await BringIntoView(liveIndex);
+			if (reloadOk)
+				await BringIntoView(liveIndex);
 		}
 	},
 	// Flatten Summary (keep text, permanently discard stored originals)
@@ -1429,6 +1468,8 @@ async function OnChatChanged(data)
 	// guarded paths.
 	const ilsInstance = GetILSInstance();
 	if (ilsInstance.operationLock)
+		return;
+	if (!gSettings.doLegacyRecovery)
 		return;
 
 	try

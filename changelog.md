@@ -1,13 +1,17 @@
 # Full Changelog
 
 #### v1.2.2
-Added a feature to flatten summarize. Some users had over 250mb chat sizes; this will permanetely delete those messages and reduce file size. Use with caution
+Added event hooks for selection, summary creation, and restore actions so other extensions can respond to the summary workflow.<br>
+Fork: Added a flatten-summary feature for permanently discarding stored originals and reducing very large chat files. Use with caution.
 
 #### v1.2.1
-Added multiple guards to prevent chat corruption and other issues. See corruption_guard for details
+Added an option to use multiple messages as the summary prompt. This should make the prompt respect the "Character Names Behavior" setting.<br>
+Fork: Added stronger guards against chat corruption and related failure cases. See `corruption_guard.md` for details.
 
 #### v1.2.0
-Added guards to prevent chat mutation that overwrote entire chat history.
+Fixed original-message duplication that could cause chat-file bloat, with recovery support for older summaries.<br>
+Added error checking for rare but critical chat-save failures.<br>
+Fork: Added metadata-backed original-message storage and guards against partially loaded chats overwriting the full chat history.
 
 #### v1.1.9
 Streaming support for Text Completion API. It uses the setting from the preset and will allow larger reply sizes for certain LLM providers.
