@@ -73,6 +73,8 @@ import
 	GarbageCollectStore,
 } from './originals-store.js'
 
+import { RegisterVectFoxMessageSource } from './vectfox-message-source.js'
+
 // =========================
 // Helpers
 // =========================
@@ -1721,6 +1723,9 @@ jQuery(async () =>
 {
 	const stContext = SillyTavern.getContext();
 	const ilsInstance = GetILSInstance();
+
+	// First, before any await: VectFox counts it from its next read of the chat.
+	RegisterVectFoxMessageSource(stContext, ilsInstance);
 
 	await LoadSettings(stContext);
 
